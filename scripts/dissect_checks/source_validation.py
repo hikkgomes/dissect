@@ -6,6 +6,10 @@ from pathlib import Path
 import re
 import tokenize
 import io
+import json
+import os
+import subprocess
+import tempfile
 
 
 _PYTHON_SUFFIXES = {".py", ".pyi"}
@@ -15,6 +19,35 @@ _C_LIKE_SUFFIXES = {
     ".go", ".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hh", ".hpp",
     ".hxx", ".ipp", ".tpp", ".java", ".cs", ".rs",
 }
+
+
+def _jsx_error(suffix: str, data: bytes) -> str | None:
+    """Parse JSX with the bundled runtime, without loading repository config."""
+    binary = Path(__file__).resolve().parents[1] / "vendor" / "anti-slop" / "node_modules" / ".bin" / "oxlint"
+    if os.name == "nt":
+        binary = binary.with_suffix(".cmd")
+    try:
+        with tempfile.TemporaryDirectory(prefix="dissect-jsx-") as directory:
+            root = Path(directory)
+            source = root / ("source" + suffix)
+            source.write_bytes(data)
+            config = root / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            result = subprocess.run(
+                [str(binary), "--config", str(config), "--disable-nested-config",
+                 "--no-ignore", "--threads", "1", "-A", "all", "--format", "json", source.name],
+                cwd=root, capture_output=True, text=True, timeout=5, check=False,
+            )
+            output = json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        return "parser_timeout"
+    except (OSError, ValueError):
+        return "parser_unavailable"
+    if not isinstance(output, dict) or output.get("number_of_files") != 1 or not isinstance(output.get("diagnostics"), list):
+        return "parser_unavailable"
+    if result.returncode not in (0, 1):
+        return "parser_unavailable"
+    return "parse_error" if result.returncode or output["diagnostics"] else None
 
 
 def _python_error(data: bytes, path: str) -> str | None:
@@ -63,9 +96,8 @@ def _raw_string_end(text: str, index: int, suffix: str) -> int | None:
 def balanced_delimiter_error(path: str, source: bytes | str) -> str | None:
     """Return a conservative syntax error without claiming to be a parser.
 
-    This guard only prevents recovered structural matches from being accepted
-    when a source snapshot is visibly truncated.  Language parsers remain the
-    authority for acceptance and may report additional errors.
+    Python and JSX use language parsers. Other languages use a delimiter guard
+    to reject visibly truncated snapshots before structural analysis.
     """
     data = source if isinstance(source, bytes) else source.encode("utf-8", errors="surrogatepass")
     if b"\0" in data[:4096]:
@@ -73,6 +105,8 @@ def balanced_delimiter_error(path: str, source: bytes | str) -> str | None:
     suffix = Path(path).suffix.lower()
     if suffix in _PYTHON_SUFFIXES:
         return _python_error(data, path)
+    if suffix in {".jsx", ".tsx"}:
+        return _jsx_error(suffix, data)
     text = data.decode("utf-8", errors="replace")
     if suffix in _JS_SUFFIXES and re.search(
         r"(?m)\b(?:const|let|var)\s*=\s*[;,]|\binterface\s*\{|"

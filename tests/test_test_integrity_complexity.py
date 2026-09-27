@@ -22,8 +22,9 @@ from dissect_checks.test_integrity.change_analysis import ChangePartition
 from diff_file_list import DiffEntry, changed_entries
 from dissect_checks.test_integrity.evidence_matrix import MatrixScenario, _matrix_candidates, build_matrix, execute_approved_matrix, flakiness_evidence, interpret_matrix
 from dissect_checks.test_integrity.model import TestRunResult, SCENARIO_IDS
-from dissect_checks.test_integrity.mutation import removal_decision
-from dissect_checks.test_integrity.proof_test import ProofCandidate, proof_outcome, validate_test_patch
+from dissect_checks.test_integrity.mutation import removal_decision, _valid_source
+from dissect_checks.test_integrity.proof_test import ProofCandidate, proof_outcome, validate_test_patch, _delimiter_error
+from dissect_checks.source_validation import balanced_delimiter_error
 from dissect_checks.test_integrity.orchestrator import _approval_config, source_maps
 from dissect_checks.test_integrity.inventory import build_inventory
 from dissect_checks.test_integrity.static_analysis import analyse_static, new_test_approval_digest
@@ -605,6 +606,58 @@ class TestIntegrityComplexityTests(unittest.TestCase):
             (root / "pyproject.toml").write_text("[tool.ruff.lint.mccabe]\nmax-complexity = 7\n")
             self.assertEqual(resolve_policy(root, "python")["threshold"], 7)
             self.assertEqual(repository_policy(root, "python")["source"], "repository")
+
+    def test_jsx_validation_across_complexity_mutation_and_proof_tests(self) -> None:
+        valid = [
+            "export const C = () => <div />;",
+            "export const C = () => <div>Hello</div>;",
+            "export const C = () => <p>We're ready</p>;",
+            'export const C = () => <p>const =; function bad(:</p>;',
+            'export const C = () => <><div title="a > b">{items.map(x => <span key={x}>{x}</span>)}</div></>;',
+            'export const C = () => <div>{/a[\\/]/.test(value) ? `hello ${value}` : "no"}{/* comment */}</div>;',
+        ]
+        invalid = [
+            "export const C = () => <div></span>;",
+            "export const C = () => <div>Hello;",
+            "export const C = () => <div>{value + }</div>;",
+            "export const C = () => <><div /></div>;",
+        ]
+        for suffix in (".jsx", ".tsx"):
+            path = "example" + suffix
+            for source in valid:
+                with self.subTest(path=path, source=source):
+                    self.assertTrue(extract_functions(path, source))
+                    self.assertTrue(_valid_source(path, source))
+                    self.assertIsNone(_delimiter_error(source, path))
+            for source in invalid:
+                with self.subTest(path=path, source=source):
+                    with self.assertRaises(SyntaxError):
+                        extract_functions(path, source)
+                    self.assertFalse(_valid_source(path, source))
+                    self.assertEqual(_delimiter_error(source, path), "parse_error")
+        with tempfile.TemporaryDirectory() as directory:
+            result = analyse_complexity(
+                Path(directory), ["example.tsx"], mode="diff",
+                base_contents={"example.tsx": valid[1]},
+                head_contents={"example.tsx": valid[2]},
+                changed_ranges={"example.tsx": [(1, 1)]},
+            )
+            self.assertEqual(result.status, "complete")
+            self.assertEqual(result.checked_files, 1)
+            self.assertFalse(result.parse_errors)
+
+    def test_jsx_parser_failures_are_not_accepted_as_valid_source(self) -> None:
+        source = "export const C = () => <div>Hello</div>;"
+        with patch("dissect_checks.source_validation.subprocess.run", side_effect=FileNotFoundError):
+            self.assertEqual(balanced_delimiter_error("example.tsx", source), "parser_unavailable")
+        with patch("dissect_checks.source_validation.subprocess.run", side_effect=subprocess.TimeoutExpired("oxlint", 5)):
+            self.assertEqual(balanced_delimiter_error("example.tsx", source), "parser_timeout")
+        for output in ('{}', 'not json', '{"number_of_files": 0, "diagnostics": []}'):
+            with self.subTest(output=output), patch(
+                "dissect_checks.source_validation.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=output),
+            ):
+                self.assertEqual(balanced_delimiter_error("example.tsx", source), "parser_unavailable")
 
     def test_complexity_diff_reports_growth_and_parse_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
