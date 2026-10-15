@@ -23,6 +23,33 @@ from review_ledger import validate_candidate  # noqa: E402
 
 
 class AntiSlopTests(unittest.TestCase):
+    def test_diff_snapshots_scan_typescript_and_mixed_languages(self) -> None:
+        for names in (("app.ts", "view.tsx"), ("app.ts", "view.tsx", "app.js")):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for name in names:
+                    source = (
+                        (ROOT / "tests/fixtures/anti-slop/widen-then-assert-positive.ts").read_text()
+                        if name.endswith((".ts", ".tsx")) else "export const value = 1;\n"
+                    )
+                    (root / name).write_text(source)
+                entries = [DiffEntry("A", name, name, True, "untracked") for name in names]
+                candidates, _, coverage, _ = build_review_context.optional_analyser_evidence(
+                    root, "diff", list(names), entries, "", {"review_options": {"comment_slop": False}},
+                )
+                backend = coverage["anti-slop"]["backends"]["oxlint-js-ts"]
+                self.assertEqual(backend["state"], "Checked")
+                self.assertEqual(backend["checked_files"], len(names))
+                self.assertEqual(backend["skipped_files"], 0)
+                evidence = [
+                    item for candidate in candidates for item in candidate["supporting_evidence"]
+                    if candidate["source"] == "anti-slop/no-widen-then-assert"
+                ]
+                self.assertEqual({item["file"] for item in evidence}, {"app.ts", "view.tsx"})
+                self.assertTrue(all(item["line"] == 4 for item in evidence))
+                self.assertTrue(all(item["language_id"] == "typescript" for item in evidence))
+                self.assertTrue(all(item["source_layer"] == "untracked" for item in evidence))
+
     def test_preflight_skip_reasons_are_stable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

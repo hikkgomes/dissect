@@ -90,6 +90,12 @@ uses independent monotonic file, byte, candidate, and deadline limits. See
 `reference/review-context-schema.json` and
 `reference/anti-slop-rule-contract.md` for persisted coverage and rule details.
 
+Use the configured context timeout (300 seconds by default). Do not shorten it
+unless the caller requests a shorter limit. A timeout is incomplete analysis;
+record the limit and exit status. An unapproved test matrix or missing oracle
+is missing evidence, not a failed test run. Keep those reasons separate from
+parser failures and unavailable runtimes.
+
 Test-integrity analysis inventories test artefacts and production subjects,
 partitions the change, and records static candidates separately from dynamic
 evidence. When tests are applicable, the evidence matrix compares base code with

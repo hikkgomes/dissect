@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -13,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from analysis_budget import AnalysisBudget, AnalysisBudgetExceeded, analysis_limits  # noqa: E402
-from build_review_context import _diff_optional_targets, _terminate_process_group, main  # noqa: E402
+from build_review_context import _caller_is_alive, _diff_optional_targets, _terminate_process_group, main  # noqa: E402
 from dissect_checks import comment_slop  # noqa: E402
 from dissect_checks.anti_slop import orchestrator, oxlint_backend  # noqa: E402
 from dissect_checks.anti_slop.chunking import CommandChunkError, iter_command_chunks  # noqa: E402
@@ -648,6 +651,79 @@ class AnalysisContractTests(unittest.TestCase):
                 if process.poll() is None:
                     _terminate_process_group(process)
 
+    def test_caller_permission_denied_does_not_mean_process_absent(self) -> None:
+        self.assertTrue(_caller_is_alive(os.getpid()))
+        with patch("build_review_context.os.kill", side_effect=PermissionError):
+            self.assertTrue(_caller_is_alive(os.getpid()))
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait(timeout=5)
+        self.assertFalse(_caller_is_alive(ended.pid))
+
+    def test_context_supervisor_stops_when_caller_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "context.json"
+            output.write_text("previous context\n")
+            pid_path = root / "child.pid"
+            caller_code = (
+                "import pathlib, time\n"
+                f"ready = pathlib.Path({str(pid_path)!r})\n"
+                "deadline = time.monotonic() + 10\n"
+                "while not ready.exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.01)\n"
+                "time.sleep(0.2)\n"
+            )
+            worker_code = (
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, lambda *args: sys.exit(0))\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "try:\n"
+                f"    pathlib.Path({str(pid_path)!r}).write_text(json.dumps([os.getpid(), child.pid]))\n"
+                "    time.sleep(60)\n"
+                "finally:\n"
+                "    child.terminate()\n"
+                "    child.wait(timeout=5)\n"
+            )
+            caller = subprocess.Popen([sys.executable, "-c", caller_code])
+            caller_waiter = threading.Thread(target=caller.wait)
+            caller_waiter.start()
+            try:
+                with patch("build_review_context._worker_arguments", return_value=[sys.executable, "-c", worker_code]), patch.object(
+                    sys, "argv", [
+                        "build_review_context.py", "--root", str(root), "--mode", "full",
+                        "--timeout", "10", "--caller-pid", str(caller.pid), "--output", str(output),
+                    ],
+                ):
+                    self.assertEqual(main(), 143)
+                caller.wait(timeout=5)
+                self.assertTrue(pid_path.exists())
+                for pid in json.loads(pid_path.read_text()):
+                    for _ in range(100):
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.01)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                self.assertEqual(output.read_text(), "previous context\n")
+            finally:
+                if caller.poll() is None:
+                    caller.terminate()
+                caller.wait(timeout=5)
+                caller_waiter.join(timeout=5)
+                if pid_path.exists():
+                    worker_pid, child_pid = json.loads(pid_path.read_text())
+                    for pid in (child_pid, worker_pid):
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        os.waitpid(worker_pid, 0)
+                    except ChildProcessError:
+                        pass
+
     def test_context_supervisor_timeout_preserves_existing_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -657,6 +733,7 @@ class AnalysisContractTests(unittest.TestCase):
             command = [
                 sys.executable, str(ROOT / "scripts" / "build_review_context.py"),
                 "--root", str(root), "--mode", "full", "--timeout", "0.01", "--output", str(output),
+                "--caller-pid", str(os.getpid()),
             ]
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 124, result.stderr)

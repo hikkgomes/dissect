@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,50 @@ from run_benchmarks import prepare_codex_environment, run_one, tree_manifest  # 
 
 
 class ReviewWorkflowTests(unittest.TestCase):
+    def test_diff_complexity_ignores_unchanged_callers_but_keeps_semantic_context(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for arguments in (
+                ("init", "-q"), ("config", "user.email", "test@example.com"),
+                ("config", "user.name", "Test"), ("config", "commit.gpgsign", "false"),
+            ):
+                subprocess.run(["git", *arguments], cwd=root, check=True, capture_output=True)
+            service = root / "service.py"
+            service.write_text("def load_user(value):\n    return value\n")
+            (root / "route.py").write_text("from service import load_user\ndef route(value):\n    return load_user(value)\n")
+            (root / ".ai-review").mkdir()
+            (root / ".ai-review/local.json").write_text(json.dumps({
+                "review_options": {"analysis_limits": {"complexity_fallback_threshold": 1}},
+            }))
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=root, check=True)
+            service.write_text(
+                "def load_user(value):\n"
+                "    if value > 0:\n"
+                "        return 1\n"
+                "    if value < 0:\n"
+                "        return -1\n"
+                "    return 0\n"
+            )
+            subprocess.run(["git", "commit", "-qam", "change"], cwd=root, check=True)
+            context = build(root, "diff", "HEAD^", None)
+            self.assertIn("route.py", context["scope"]["files"])
+            self.assertEqual(context["coverage"]["complexity"]["state"], "Checked")
+            self.assertEqual(context["complexity"]["applicable_files"], 1)
+            self.assertEqual(context["complexity"]["skipped_files"], 0)
+            growth = context["complexity"]["candidates"]
+            self.assertEqual(len(growth), 1)
+            self.assertEqual(growth[0]["function"]["logical_path"], "service.py")
+            self.assertEqual(growth[0]["base_complexity"], 1)
+            self.assertEqual(growth[0]["head_complexity"], 3)
+            self.assertEqual(growth[0]["delta"], 2)
+            self.assertTrue(any(item["id"] == growth[0]["candidate_id"] for item in context["candidates"]))
+            service.write_text("def load_user(:\n")
+            subprocess.run(["git", "commit", "-qam", "malformed change"], cwd=root, check=True)
+            context = build(root, "diff", "HEAD^", None)
+            self.assertEqual(context["coverage"]["complexity"]["state"], "Not verified")
+            self.assertTrue(context["complexity"]["parse_errors"])
+
     def test_reference_index_preserves_plain_and_dotted_symbols(self) -> None:
         self.assertEqual(
             reference_tokens("schema.load_user($account)"),

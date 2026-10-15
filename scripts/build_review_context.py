@@ -1239,10 +1239,11 @@ def _diff_optional_targets(
             language_id = "c"
         elif backend_id == "ast-grep-cpp":
             language_id = "cpp"
-        else:
-            language_id = next((spec.language_id for spec in LANGUAGE_SPECS if spec.anti_slop_backend == backend_id), "")
         for value in values:
-            anti_language_by_path[value] = language_id
+            anti_language_by_path[value] = (
+                language_id if backend_id in {"ast-grep-c", "ast-grep-cpp"}
+                else language_for_path(value).language_id
+            )
 
     fallback_entries = [
         DiffEntry("M", path, path, True, "working-tree")
@@ -1649,9 +1650,10 @@ def build(
         intent_text=review_intent.get("summary", ""),
         trusted_intent_text=review_intent.get("approval_text", ""),
     )
+    complexity_paths = primary_paths if mode == "diff" else semantic_context_paths
     complexity = complexity_orchestrator.analyse(
         root,
-        semantic_context_paths,
+        complexity_paths,
         mode=mode,
         config=config,
         base_contents=base_contents,
@@ -1660,7 +1662,7 @@ def build(
         source_kind=_head_source_layer(mode, entries),
         source_kind_by_path=(
             test_integrity_orchestrator._head_source_kinds(
-                entries, semantic_context_paths, source_base_revision, root=root,
+                entries, complexity_paths, source_base_revision, root=root,
             )
             if mode == "diff" else None
         ),
@@ -1823,11 +1825,23 @@ def _terminate_process_group(process: subprocess.Popen[str]) -> None:
             pass
 
 
+def _caller_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # A sandbox can deny signalling a live parent outside its boundary.
+        pass
+    return True
+
+
 def _run_supervisor(args: argparse.Namespace) -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix="dissect-context-", suffix=".json")
     os.close(descriptor)
     temporary = Path(temporary_name)
+    process = None
     try:
         try:
             process = subprocess.Popen(
@@ -1842,7 +1856,21 @@ def _run_supervisor(args: argparse.Namespace) -> int:
             print(f"could not start context worker: {redact_sensitive_text(str(error))}", file=sys.stderr)
             return 1
         try:
-            stdout, stderr = process.communicate(timeout=args.timeout)
+            deadline = time.monotonic() + args.timeout
+            while True:
+                if args.caller_pid is not None and not _caller_is_alive(args.caller_pid):
+                    _terminate_process_group(process)
+                    print("review caller exited; context construction stopped", file=sys.stderr)
+                    return 143
+                remaining = max(0.001, deadline - time.monotonic())
+                try:
+                    stdout, stderr = process.communicate(
+                        timeout=min(1.0, remaining) if args.caller_pid is not None else remaining,
+                    )
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
         except subprocess.TimeoutExpired:
             _terminate_process_group(process)
             try:
@@ -1871,6 +1899,10 @@ def _run_supervisor(args: argparse.Namespace) -> int:
         print(str(args.output))
         return 0
     finally:
+        if process is not None:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
         try:
             temporary.unlink()
         except FileNotFoundError:
@@ -1890,6 +1922,7 @@ def main() -> int:
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--worker-delay", type=float, default=0.0, help=argparse.SUPPRESS)
+    parser.add_argument("--caller-pid", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.timeout is None:
@@ -1901,6 +1934,8 @@ def main() -> int:
         parser.error("--timeout must be greater than zero")
     if not math.isfinite(args.worker_delay) or args.worker_delay < 0:
         parser.error("--worker-delay must be finite and non-negative")
+    if args.caller_pid is not None and args.caller_pid <= 0:
+        parser.error("--caller-pid must be positive")
     if args.worker:
         try:
             if args.worker_delay:
