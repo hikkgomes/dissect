@@ -475,6 +475,14 @@ class TestIntegrityComplexityTests(unittest.TestCase):
                     )
                     self.assertFalse(result.candidates)
 
+    def test_snapshot_package_test_command_is_detected(self) -> None:
+        from dissect_checks.test_integrity.evidence_matrix import _command_from_config
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            snapshot = {"frontend/package.json": json.dumps({"scripts": {"test": "node --test"}})}
+            self.assertEqual(_command_from_config(root, {}, snapshot_texts=snapshot),
+                             ("npm test", "snapshot package manifest: frontend/package.json"))
+
     def test_matrix_keeps_four_scenarios_and_uses_exact_approval(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

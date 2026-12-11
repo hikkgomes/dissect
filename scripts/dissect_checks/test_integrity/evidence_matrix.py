@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -675,7 +676,6 @@ def _command_from_config(
             cwd=root, capture_output=True, text=True, check=False, timeout=5,
         )
         if result.returncode == 0:
-            import json
             payload = json.loads(result.stdout)
             detected = payload.get("commands", {}).get("test") if isinstance(payload, dict) else None
             if isinstance(detected, str) and detected.strip():
