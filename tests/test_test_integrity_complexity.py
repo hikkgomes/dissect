@@ -285,6 +285,44 @@ class TestIntegrityComplexityTests(unittest.TestCase):
             )
             self.assertNotIn("test_integrity_new_test_approval", effective["review_options"])
 
+    def test_inventory_indexes_first_whole_symbol_and_preserves_import_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            values = {
+                "src/accounts.js": "function save() {}\nfunction $get() {}\nfunction skip() {}\n",
+                "src/other.js": "function save() {}\n",
+                "tests/accounts.test.js": (
+                    "// save\n"
+                    "import { $GET } from 'lib'; saveLater(); $save();\n"
+                    "test('a', () => { save(); $get();\n"
+                    "    save(); skip$(); 'skip'; });\n"
+                ),
+            }
+            inventory = build_inventory(Path(directory), values, content_by_path=values)
+            subjects = {s.subject_id: s.qualified_name for s in inventory.subjects}
+            actual = sorted((subjects[r["subject_id"]], r["line"], r["evidence_kind"]) for r in inventory.relations)
+            self.assertEqual(actual, [
+                ("$get", 3, "direct_import_or_reference"),
+                ("save", 3, "direct_symbol_reference"),
+                ("save", 3, "direct_symbol_reference"),
+            ])
+
+    def test_inventory_ignores_quoted_rust_and_links_each_distinct_location_once(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            values = {
+                "src/main.rs": (
+                    'fn rewrite() { s.replace("fn batch(x:", "fn batch(y:"); }\n'
+                    '// fn hidden() {}\n'
+                    'impl A { fn load() {} } impl B { fn load() {} }\n'
+                    'impl C { fn load() {} }\n'
+                ),
+                "tests/fixtures/example.rs": "load(); batch(); hidden();\n",
+            }
+            inventory = build_inventory(Path(directory), values, content_by_path=values)
+            self.assertEqual([(s.qualified_name, s.start_line) for s in inventory.subjects],
+                             [("rewrite", 1), ("load", 3), ("load", 4)])
+            self.assertCountEqual([r["subject_id"] for r in inventory.relations],
+                                  [s.subject_id for s in inventory.subjects if s.qualified_name == "load"])
+
     def test_inventory_separates_test_tooling_from_production_test_names(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

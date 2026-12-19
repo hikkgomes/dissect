@@ -571,10 +571,13 @@ def _text_subjects(path: str, text: str, digest: str, source_kind: str) -> list[
         return []
     result: list[TestSubject] = []
     lines = text.splitlines()
+    # Quoted source snippets (for example both arguments of a replacement)
+    # and comments are not declarations. Masking preserves the source offsets.
+    code = _mask_non_code(text)
     for match in pattern.finditer(text):
-        name = next((value for value in match.groups() if value), "")
-        if not name:
+        if match.lastindex is None or code[match.start(match.lastindex)] == " ":
             continue
+        name = match[match.lastindex]
         line = text.count("\n", 0, match.start()) + 1
         depth = 0
         end_line = line
@@ -623,22 +626,38 @@ def _reference_source(path: str, text: str) -> str:
     return re.sub(r"(['\"])(?:\\.|(?!\1).)*\1", " ", value, flags=re.S)
 
 
+_SYMBOL = re.compile(r"[\w$]+")
+_IMPORT_TAIL = re.compile(r"(?:from|import|require|use|using|include|mod)\b([^\n;]*)", re.I)
+
+
 def _relations(test: TestArtifact, text: str, subjects: Iterable[TestSubject]) -> list[Mapping[str, Any]]:
     result: list[Mapping[str, Any]] = []
     code = _reference_source(test.logical_path, text)
+    # Index the first whole-symbol match once per test. Searching the entire
+    # file again for every declaration dominates large repository reviews.
+    first: dict[str, int] = {}
+    for token in _SYMBOL.finditer(code):
+        first.setdefault(token[0], token.start())
+    imports = "\n".join(match[1] for match in _IMPORT_TAIL.finditer(code))
     for subject in subjects:
         name = subject.qualified_name.rsplit(".", 1)[-1]
-        reference = re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", code)
-        if reference is None:
-            continue
-        imported = bool(re.search(rf"(?:from|import|require|use|using|include|mod)\b[^\n;]*{re.escape(name)}", code, re.I))
+        offset = first.get(name)
+        if offset is None:
+            if _SYMBOL.fullmatch(name):
+                continue
+            # Some valid identifiers contain e.g. Unicode combining marks.
+            reference = re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", code)
+            if reference is None:
+                continue
+            offset = reference.start()
+        imported = bool(re.search(re.escape(name), imports, re.I))
         result.append({
             "test_artifact_id": test.artifact_id,
             "subject_id": subject.subject_id,
             "evidence_kind": "direct_import_or_reference" if imported else "direct_symbol_reference",
             "confidence": "high" if imported else "medium",
             "path": test.logical_path,
-            "line": text.count("\n", 0, reference.start()) + 1,
+            "line": text.count("\n", 0, offset) + 1,
             "source_layer": test.source_kind,
             "subject_source_layer": subject.source_kind,
             "test_content_sha256": test.content_sha256,
@@ -763,6 +782,9 @@ def build_inventory(
         readable_sources.append((artifact, text))
     # Build subjects before relations. A production file may sort after its
     # tests, so a single source-order pass would silently lose valid mappings.
+    # The evidence format identifies declarations by name and line range, not
+    # column. Coalesce only identical records before generating their edges.
+    subjects = list(dict.fromkeys(subjects))
     relations: list[Mapping[str, Any]] = []
     for artifact, text in readable_sources:
         if artifact.role in {"test", "test helper", "fixture", "snapshot or golden file"}:
